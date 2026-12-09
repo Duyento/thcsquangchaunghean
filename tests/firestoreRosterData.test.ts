@@ -122,10 +122,10 @@ class FakeDocumentStore implements FirestoreRosterTransactionStore {
       if (failAt === writes) throw new Error("Injected transaction write failure.");
     };
     const transaction: FirestoreRosterTransaction = {
-      async getDocument(path) {
+      async getDocument(path: readonly string[]) {
         return working.get(path.join("/")) ?? null;
       },
-      createDocument(path, fields) {
+      createDocument(path: readonly string[], fields: Record<string, unknown>) {
         const key = path.join("/");
         if (working.has(key)) {
           throw Object.assign(new Error("Already exists"), { code: "already-exists" });
@@ -136,7 +136,7 @@ class FakeDocumentStore implements FirestoreRosterTransactionStore {
         });
         afterWrite();
       },
-      updateDocument(path, fields) {
+      updateDocument(path: readonly string[], fields: Record<string, unknown>) {
         const key = path.join("/");
         const existing = working.get(key);
         if (!existing || typeof existing.data !== "object" || existing.data === null) {
@@ -148,7 +148,7 @@ class FakeDocumentStore implements FirestoreRosterTransactionStore {
         });
         afterWrite();
       },
-      deleteDocument(path) {
+      deleteDocument(path: readonly string[]) {
         working.delete(path.join("/"));
         afterWrite();
       },
@@ -552,7 +552,7 @@ test("unverified teacher UID cannot create an active assignment or a scope", asy
   store.seed(["schools", schoolId, "staff", "staff-001"], staffData("staff-001"));
   seedLinkedAccount(store, actorUid, "admin-account", "admin");
   const teacherUid = "teacher-uid-unverified";
-  const assignments = createTeachingAssignmentService(store, async (uid) => uid === actorUid);
+  const assignments = createTeachingAssignmentService(store, async (uid: string) => uid === actorUid);
   await assert.rejects(
     assignments.create(schoolId, yearId, {
       teacherUid,

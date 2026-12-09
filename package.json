@@ -9,7 +9,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "npm run test:firebase-emulator && tsx --test tests/adminService.test.ts",
+    "test": "npm run test:firebase-emulator && tsx --test tests/adminService.test.ts tests/firestoreSchoolData.test.ts tests/firestoreRosterData.test.ts",
     "test:firebase-emulator": "tsx scripts/runFirebaseEmulatorTests.ts",
     "emulator:start": "tsx scripts/startFirebaseEmulators.ts",
     "emulator:seed-super-admin": "tsx scripts/seedSuperAdminEmulator.ts"

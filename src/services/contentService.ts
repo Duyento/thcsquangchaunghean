@@ -10,12 +10,27 @@ import {
 } from "../types/adminTypes";
 import { OFFICIAL_QUESTIONS, OFFICIAL_TOPICS } from "../data/officialData";
 import { resolveSiteImageUrl, siteImages } from "../assets/siteImages";
-import { adminService } from "./adminService";
 import * as XLSX from "xlsx";
 import {
   assertStorageWriteLockClear,
   withLocalStorageWriteLock,
 } from "./storageWriteLock";
+
+export type ContentActivityEntity = "question" | "post" | "video" | "image";
+
+export interface ContentActivityEntry {
+  action: string;
+  entity: ContentActivityEntity;
+  details: string;
+  entityId?: string;
+}
+
+interface ContentServiceAdminAccess {
+  getCurrentSessionUser(): UserAccount | null;
+  getSessionActor(actor: UserAccount): UserAccount | null;
+  hasPermission(user: UserAccount | null | undefined, permission: AdminPermission): boolean;
+  recordContentActivity(actor: UserAccount, entry: ContentActivityEntry): void;
+}
 
 const STORAGE_KEY_QUESTIONS = "thcs_quang_chau_content_questions";
 const STORAGE_KEY_POSTS = "thcs_quang_chau_content_posts";
@@ -229,6 +244,21 @@ const INITIAL_IMAGES: GalleryImageItem[] = [
 
 class ContentService {
   private memoryStorage: Record<string, string> = {};
+  private adminAccess: ContentServiceAdminAccess | null = null;
+
+  configureAdminAccess(access: ContentServiceAdminAccess): void {
+    if (this.adminAccess && this.adminAccess !== access) {
+      throw new Error("ContentService admin access has already been configured.");
+    }
+    this.adminAccess = access;
+  }
+
+  private getAdminAccess(): ContentServiceAdminAccess {
+    if (!this.adminAccess) {
+      throw new Error("ContentService admin access is not configured.");
+    }
+    return this.adminAccess;
+  }
 
   private getStorage<T>(key: string, defaultValue: T): T {
     try {
@@ -319,7 +349,7 @@ class ContentService {
     const resolved = list.map((question) => question.imageUrl
       ? { ...question, imageUrl: resolveSiteImageUrl(question.imageUrl) }
       : question);
-    if (!actor) {
+    if (!actor || !this.hasContentAccess(actor, "manage_questions")) {
       // Public view: only published questions
       return resolved.filter((q) => q.status === "published");
     }
@@ -347,7 +377,7 @@ class ContentService {
       status?: ContentStatus;
     }
   ): { success: boolean; question?: ManageableQuestion; error?: string } {
-    this.assertContentPermission(actor, "manage_questions");
+    actor = this.assertContentPermission(actor, "manage_questions");
 
     if (!data.question.trim() || data.options.some((o) => !o.text.trim()) || !data.explanation.trim()) {
       return { success: false, error: "Vui lòng nhập đầy đủ nội dung câu hỏi, 4 đáp án và lời giải thích." };
@@ -402,7 +432,7 @@ class ContentService {
     id: string,
     updates: Partial<ManageableQuestion>
   ): { success: boolean; question?: ManageableQuestion; error?: string } {
-    this.assertContentPermission(actor, "manage_questions");
+    actor = this.assertContentPermission(actor, "manage_questions");
 
     const questions = this.getQuestions(actor);
     const target = questions.find((q) => q.id === id);
@@ -456,7 +486,7 @@ class ContentService {
     actor: UserAccount,
     id: string
   ): { success: boolean; question?: ManageableQuestion; error?: string } {
-    this.assertContentPermission(actor, "manage_questions");
+    actor = this.assertContentPermission(actor, "manage_questions");
 
     const questions = this.getQuestions(actor);
     const target = questions.find((q) => q.id === id);
@@ -495,7 +525,7 @@ class ContentService {
   }
 
   private deleteQuestionUnlocked(actor: UserAccount, id: string): { success: boolean; error?: string } {
-    this.assertContentPermission(actor, "manage_questions");
+    actor = this.assertContentPermission(actor, "manage_questions");
 
     const questions = this.getQuestions(actor);
     const target = questions.find((q) => q.id === id);
@@ -516,12 +546,18 @@ class ContentService {
   }
 
   exportQuestionsJSON(): string {
-    const questions = this.getQuestions(adminService.getCurrentSessionUser());
+    const actor = this.getAdminAccess().getCurrentSessionUser();
+    if (!actor) throw new Error("LỖI BẢO MẬT: Cần phiên đăng nhập hợp lệ để xuất câu hỏi.");
+    const sessionActor = this.assertContentPermission(actor, "manage_questions");
+    const questions = this.getQuestions(sessionActor);
     return JSON.stringify(questions, null, 2);
   }
 
   exportQuestionsExcel(): void {
-    const questions = this.getQuestions(adminService.getCurrentSessionUser());
+    const actor = this.getAdminAccess().getCurrentSessionUser();
+    if (!actor) throw new Error("LỖI BẢO MẬT: Cần phiên đăng nhập hợp lệ để xuất câu hỏi.");
+    const sessionActor = this.assertContentPermission(actor, "manage_questions");
+    const questions = this.getQuestions(sessionActor);
     const rows = questions.map((q, idx) => ({
       STT: idx + 1,
       "Mã câu hỏi": q.code,
@@ -550,7 +586,7 @@ class ContentService {
   }
 
   private importQuestionsJSONUnlocked(actor: UserAccount, jsonStr: string): { success: boolean; count?: number; error?: string } {
-    this.assertContentPermission(actor, "manage_questions");
+    actor = this.assertContentPermission(actor, "manage_questions");
     try {
       const data = JSON.parse(jsonStr);
       if (!Array.isArray(data)) {
@@ -612,7 +648,7 @@ class ContentService {
       ...post,
       coverImage: resolveSiteImageUrl(post.coverImage),
     }));
-    if (!actor) {
+    if (!actor || !this.hasContentAccess(actor, "manage_posts")) {
       return resolved.filter((p) => p.status === "published");
     }
     return resolved;
@@ -638,7 +674,7 @@ class ContentService {
       status?: ContentStatus;
     }
   ): { success: boolean; post?: ArticlePost; error?: string } {
-    this.assertContentPermission(actor, "manage_posts");
+    actor = this.assertContentPermission(actor, "manage_posts");
 
     if (!data.title.trim() || !data.content.trim()) {
       return { success: false, error: "Vui lòng nhập tiêu đề và nội dung bài viết." };
@@ -690,7 +726,7 @@ class ContentService {
     id: string,
     updates: Partial<ArticlePost>
   ): { success: boolean; post?: ArticlePost; error?: string } {
-    this.assertContentPermission(actor, "manage_posts");
+    actor = this.assertContentPermission(actor, "manage_posts");
 
     const posts = this.getPosts(actor);
     const target = posts.find((p) => p.id === id);
@@ -733,7 +769,7 @@ class ContentService {
   }
 
   private deletePostUnlocked(actor: UserAccount, id: string): { success: boolean; error?: string } {
-    this.assertContentPermission(actor, "manage_posts");
+    actor = this.assertContentPermission(actor, "manage_posts");
 
     const posts = this.getPosts(actor);
     const target = posts.find((p) => p.id === id);
@@ -752,7 +788,7 @@ class ContentService {
     const resolved = list.map((video) => video.thumbnailUrl
       ? { ...video, thumbnailUrl: resolveSiteImageUrl(video.thumbnailUrl) }
       : video);
-    if (!actor) {
+    if (!actor || !this.hasContentAccess(actor, "manage_videos")) {
       return resolved.filter((v) => v.status === "published");
     }
     return resolved;
@@ -779,7 +815,7 @@ class ContentService {
       status?: ContentStatus;
     }
   ): { success: boolean; video?: MediaVideoItem; error?: string } {
-    this.assertContentPermission(actor, "manage_videos");
+    actor = this.assertContentPermission(actor, "manage_videos");
 
     if (!data.title.trim() || !data.videoUrl.trim()) {
       return { success: false, error: "Vui lòng điền tiêu đề và đường dẫn video!" };
@@ -834,7 +870,7 @@ class ContentService {
     id: string,
     updates: Partial<MediaVideoItem>
   ): { success: boolean; video?: MediaVideoItem; error?: string } {
-    this.assertContentPermission(actor, "manage_videos");
+    actor = this.assertContentPermission(actor, "manage_videos");
 
     const videos = this.getVideos(actor);
     const target = videos.find((v) => v.id === id);
@@ -885,7 +921,7 @@ class ContentService {
   }
 
   private deleteVideoUnlocked(actor: UserAccount, id: string): { success: boolean; error?: string } {
-    this.assertContentPermission(actor, "manage_videos");
+    actor = this.assertContentPermission(actor, "manage_videos");
 
     const videos = this.getVideos(actor);
     const target = videos.find((v) => v.id === id);
@@ -913,7 +949,7 @@ class ContentService {
     description: string,
     topicId?: number
   ): { success: boolean; album?: ImageAlbum; error?: string } {
-    this.assertContentPermission(actor, "manage_images");
+    actor = this.assertContentPermission(actor, "manage_images");
 
     if (!name.trim()) return { success: false, error: "Vui lòng nhập tên album ảnh!" };
 
@@ -939,7 +975,7 @@ class ContentService {
       ...image,
       imageUrl: resolveSiteImageUrl(image.imageUrl),
     }));
-    if (!actor) {
+    if (!actor || !this.hasContentAccess(actor, "manage_images")) {
       filtered = filtered.filter((i) => i.status === "published");
     }
     if (albumIdFilter && albumIdFilter !== "all") {
@@ -970,7 +1006,7 @@ class ContentService {
       status?: ContentStatus;
     }
   ): { success: boolean; image?: GalleryImageItem; error?: string } {
-    this.assertContentPermission(actor, "manage_images");
+    actor = this.assertContentPermission(actor, "manage_images");
 
     if (!data.title.trim() || !data.imageUrl.trim()) {
       return { success: false, error: "Vui lòng nhập tiêu đề và tệp ảnh hợp lệ." };
@@ -1022,7 +1058,7 @@ class ContentService {
   }
 
   private deleteImageUnlocked(actor: UserAccount, id: string): { success: boolean; error?: string } {
-    this.assertContentPermission(actor, "manage_images");
+    actor = this.assertContentPermission(actor, "manage_images");
 
     const images = this.getImages(actor);
     const target = images.find((i) => i.id === id);
@@ -1047,6 +1083,14 @@ class ContentService {
     newStatus: ContentStatus,
     reason?: string
   ): { success: boolean; error?: string } {
+    const permissionByType: Record<typeof type, AdminPermission> = {
+      question: "manage_questions",
+      post: "manage_posts",
+      video: "manage_videos",
+      image: "manage_images",
+    };
+    actor = this.assertContentPermission(actor, permissionByType[type]);
+
     // Only super_admin has final approval rights
     if ((newStatus === "approved" || newStatus === "published") && actor.role !== "super_admin") {
       return { success: false, error: "Bảo mật: Chỉ Admin chính của trường mới có quyền Duyệt hoặc Xuất bản công khai nội dung!" };
@@ -1112,14 +1156,16 @@ class ContentService {
     images: GalleryImageItem[];
     total: number;
   } {
-    if (actor.role !== "super_admin" && !adminService.hasPermission(actor, "view_reports")) {
+    const access = this.getAdminAccess();
+    const sessionActor = access.getSessionActor(actor);
+    if (!sessionActor || (sessionActor.role !== "super_admin" && !access.hasPermission(sessionActor, "view_reports"))) {
       return { questions: [], posts: [], videos: [], images: [], total: 0 };
     }
 
-    const questions = this.getQuestions(actor).filter((q) => q.status === "pending_approval");
-    const posts = this.getPosts(actor).filter((p) => p.status === "pending_approval");
-    const videos = this.getVideos(actor).filter((v) => v.status === "pending_approval");
-    const images = this.getImages(actor).filter((i) => i.status === "pending_approval");
+    const questions = this.getQuestions(sessionActor).filter((q) => q.status === "pending_approval");
+    const posts = this.getPosts(sessionActor).filter((p) => p.status === "pending_approval");
+    const videos = this.getVideos(sessionActor).filter((v) => v.status === "pending_approval");
+    const images = this.getImages(sessionActor).filter((i) => i.status === "pending_approval");
 
     return {
       questions,
@@ -1131,10 +1177,27 @@ class ContentService {
   }
 
   getContentStats() {
-    const questions = this.getQuestions(adminService.getCurrentSessionUser());
-    const posts = this.getPosts(adminService.getCurrentSessionUser());
-    const videos = this.getVideos(adminService.getCurrentSessionUser());
-    const images = this.getImages(adminService.getCurrentSessionUser());
+    const access = this.getAdminAccess();
+    const activeActor = access.getCurrentSessionUser();
+    const sessionActor = activeActor ? access.getSessionActor(activeActor) : null;
+    if (!sessionActor || (sessionActor.role !== "super_admin" && !access.hasPermission(sessionActor, "view_reports"))) {
+      return {
+        totalQuestions: 0,
+        publishedQuestions: 0,
+        totalPosts: 0,
+        publishedPosts: 0,
+        totalVideos: 0,
+        publishedVideos: 0,
+        totalImages: 0,
+        publishedImages: 0,
+        pendingApprovals: 0,
+      };
+    }
+
+    const questions = this.getQuestions(sessionActor);
+    const posts = this.getPosts(sessionActor);
+    const videos = this.getVideos(sessionActor);
+    const images = this.getImages(sessionActor);
 
     const pendingCount =
       questions.filter((q) => q.status === "pending_approval").length +
@@ -1155,51 +1218,48 @@ class ContentService {
     };
   }
 
-  private assertContentPermission(user: UserAccount, permission: AdminPermission): void {
-    const sessionUser = adminService.getSessionActor(user);
+  private assertContentPermission(user: UserAccount, permission: AdminPermission): UserAccount {
+    const access = this.getAdminAccess();
+    const sessionUser = access.getSessionActor(user);
     if (!sessionUser) {
       throw new Error("LỖI BẢO MẬT: Cần phiên đăng nhập hợp lệ để quản trị nội dung.");
     }
     if (sessionUser.role === "teacher") {
       // Giáo viên được phép đề xuất câu hỏi, soạn bài viết, đề xuất video & hình ảnh vào hàng đợi phê duyệt
-      return;
+      return sessionUser;
     }
-    if (!adminService.hasPermission(sessionUser, permission)) {
+    if (!access.hasPermission(sessionUser, permission)) {
       throw new Error(`LỖI BẢO MẬT: Tài khoản của bạn không được phân quyền "${permission}" để quản trị nội dung này!`);
     }
+    return sessionUser;
+  }
+
+  private hasContentAccess(user: UserAccount, permission: AdminPermission): boolean {
+    const access = this.getAdminAccess();
+    const sessionUser = access.getSessionActor(user);
+    return Boolean(
+      sessionUser &&
+      (
+        sessionUser.role === "teacher" ||
+        access.hasPermission(sessionUser, permission) ||
+        access.hasPermission(sessionUser, "view_reports")
+      )
+    );
   }
 
   private logActivity(
     actor: UserAccount,
     action: string,
-    entity: "question" | "post" | "video" | "image" | "system",
+    entity: ContentActivityEntity,
     details: string,
     entityId?: string
   ): void {
-    // Forward to internal logs via adminService
-    try {
-      const logs = (adminService as any).getInternalActivityLogs?.() || [];
-      const newLog = {
-        id: "log-" + Date.now() + "-" + Math.random().toString(36).substring(2, 6),
-        schoolId: "school-thcs-quang-chau",
-        timestamp: new Date().toISOString(),
-        actorId: actor.id,
-        actorName: actor.fullName,
-        actorRole: actor.role,
-        action,
-        entity,
-        entityId,
-        details,
-      };
-      const updated = [newLog, ...logs].slice(0, 500);
-      if (typeof window !== "undefined" && typeof window.localStorage !== "undefined") {
-        assertStorageWriteLockClear();
-        window.localStorage.setItem("thcs_quang_chau_admin_logs", JSON.stringify(updated));
-      }
-    } catch (e) {
-      console.warn("Log forward notice:", e);
-      throw e instanceof Error ? e : new Error("Không thể ghi nhật ký nội dung.");
-    }
+    this.getAdminAccess().recordContentActivity(actor, {
+      action,
+      entity,
+      details,
+      entityId,
+    });
   }
 }
 

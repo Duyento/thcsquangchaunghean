@@ -11,20 +11,18 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/accountLinks/$(request.auth.uid)).data;
     }
 
-    function hasAccount() {
-      return hasLink()
-        && link().internalAccountId is string
-        && exists(/databases/$(database)/documents/users/$(link().internalAccountId));
+    function hasAccount(linkData) {
+      return linkData.internalAccountId is string
+        && linkData.internalAccountId.size() > 0
+        && exists(/databases/$(database)/documents/users/$(linkData.internalAccountId));
     }
 
-    function account() {
-      return get(/databases/$(database)/documents/users/$(link().internalAccountId)).data;
+    function account(internalAccountId) {
+      return get(/databases/$(database)/documents/users/$(internalAccountId)).data;
     }
 
-    function isConsistentIdentity() {
-      return hasAccount()
-        && request.auth.token.email_verified == true
-        && link().keys().hasAll([
+    function isConsistentLinkedProfile(internalAccountId, linkData, profile) {
+      return linkData.keys().hasAll([
           'authUid',
           'internalAccountId',
           'role',
@@ -33,7 +31,7 @@ service cloud.firestore {
           'createdAt',
           'linkedBy'
         ])
-        && link().keys().hasOnly([
+        && linkData.keys().hasOnly([
           'authUid',
           'internalAccountId',
           'role',
@@ -43,32 +41,68 @@ service cloud.firestore {
           'linkedBy',
           'classId'
         ])
-        && link().authUid == request.auth.uid
-        && link().internalAccountId is string
-        && link().role is string
-        && link().schoolId is string
-        && link().status is string
-        && link().createdAt is timestamp
-        && link().linkedBy is string
-        && account().keys().hasAll(['authUid', 'contactEmail'])
-        && account().authUid == request.auth.uid
-        && account().contactEmail is string
-        && link().role == account().role
-        && link().schoolId == account().schoolId
-        && link().status == account().status
-        && account().role in ['super_admin', 'admin', 'teacher', 'student']
+        && linkData.authUid == request.auth.uid
+        && internalAccountId is string
+        && internalAccountId.size() > 0
+        && linkData.internalAccountId == internalAccountId
+        && linkData.role is string
+        && linkData.schoolId is string
+        && linkData.schoolId.size() > 0
+        && linkData.status is string
+        && linkData.createdAt is timestamp
+        && linkData.linkedBy is string
+        && profile.keys().hasAll([
+          'authUid', 'contactEmail', 'fullName', 'role', 'schoolId', 'status'
+        ])
+        && profile.authUid == request.auth.uid
+        && profile.contactEmail is string
+        && profile.fullName is string
+        && profile.fullName.size() > 0
+        && profile.role is string
+        && profile.schoolId is string
+        && profile.schoolId.size() > 0
+        && profile.status is string
+        && linkData.role == profile.role
+        && linkData.schoolId == profile.schoolId
+        && linkData.status == profile.status
+        && profile.role in ['super_admin', 'admin', 'teacher', 'student']
         && (
-          account().role != 'super_admin'
-          || link().internalAccountId == 'super-admin-root'
+          profile.role != 'super_admin'
+          || internalAccountId == 'super-admin-root'
         )
-        && (account().role != 'student' || link().classId is string)
-        && account().status in ['active', 'locked', 'pending'];
+        && (
+          profile.role != 'student'
+          || (linkData.classId is string && linkData.classId.size() > 0)
+        )
+        && profile.status in ['active', 'locked', 'pending'];
+    }
+
+    function isActiveLinkedProfile(internalAccountId, linkData, profile) {
+      return isConsistentIdentity(internalAccountId, linkData, profile)
+        && linkData.status == 'active'
+        && profile.status == 'active';
+    }
+
+    function isConsistentIdentity(internalAccountId, linkData, profile) {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && isConsistentLinkedProfile(internalAccountId, linkData, profile);
+    }
+
+    function isActiveIdentity(linkData) {
+      return hasAccount(linkData)
+        && isActiveLinkedProfile(
+          linkData.internalAccountId,
+          linkData,
+          account(linkData.internalAccountId)
+        );
     }
 
     function isActiveUser() {
-      return isConsistentIdentity()
-        && link().status == 'active'
-        && account().status == 'active';
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && hasLink()
+        && isActiveIdentity(link());
     }
 
     function isSchoolAdmin(schoolId) {
@@ -79,16 +113,64 @@ service cloud.firestore {
         );
     }
 
+    function isActiveStudentOwner(ownerUid, schoolId, classId) {
+      return ownerUid is string
+        && ownerUid.size() > 0
+        && exists(/databases/$(database)/documents/accountLinks/$(ownerUid))
+        && get(/databases/$(database)/documents/accountLinks/$(ownerUid)).data.authUid == ownerUid
+        && get(/databases/$(database)/documents/accountLinks/$(ownerUid)).data.internalAccountId is string
+        && get(/databases/$(database)/documents/accountLinks/$(ownerUid)).data.internalAccountId.size() > 0
+        && get(/databases/$(database)/documents/accountLinks/$(ownerUid)).data.role == 'student'
+        && get(/databases/$(database)/documents/accountLinks/$(ownerUid)).data.schoolId == schoolId
+        && get(/databases/$(database)/documents/accountLinks/$(ownerUid)).data.classId == classId
+        && get(/databases/$(database)/documents/accountLinks/$(ownerUid)).data.status == 'active'
+        && exists(/databases/$(database)/documents/users/$(get(
+          /databases/$(database)/documents/accountLinks/$(ownerUid)
+        ).data.internalAccountId))
+        && get(/databases/$(database)/documents/users/$(get(
+          /databases/$(database)/documents/accountLinks/$(ownerUid)
+        ).data.internalAccountId)).data.authUid == ownerUid
+        && get(/databases/$(database)/documents/users/$(get(
+          /databases/$(database)/documents/accountLinks/$(ownerUid)
+        ).data.internalAccountId)).data.role == 'student'
+        && get(/databases/$(database)/documents/users/$(get(
+          /databases/$(database)/documents/accountLinks/$(ownerUid)
+        ).data.internalAccountId)).data.schoolId == schoolId
+        && get(/databases/$(database)/documents/users/$(get(
+          /databases/$(database)/documents/accountLinks/$(ownerUid)
+        ).data.internalAccountId)).data.status == 'active';
+    }
+
     function canReadSchoolRecords(schoolId) {
       return isActiveUser()
         && (
-          link().role == 'super_admin'
-          || (link().role in ['admin', 'teacher'] && link().schoolId == schoolId)
+          (link().role == 'super_admin' && link().internalAccountId == 'super-admin-root')
           || (
-            link().role == 'student'
-            && link().schoolId == schoolId
-            && resource.data.classId == link().classId
-            && resource.data.ownerUid == request.auth.uid
+            resource.data.keys().hasAll(['schoolId'])
+            && resource.data.schoolId is string
+            && resource.data.schoolId == schoolId
+            && (
+              (link().role == 'admin' && link().schoolId == schoolId)
+              || (
+                link().role == 'teacher'
+                && link().schoolId == schoolId
+                && resource.data.keys().hasAll(['classId', 'ownerUid'])
+                && resource.data.classId is string
+                && resource.data.ownerUid is string
+                && account(link().internalAccountId).homeroomClassId is string
+                && resource.data.classId == account(link().internalAccountId).homeroomClassId
+                && isActiveStudentOwner(resource.data.ownerUid, schoolId, resource.data.classId)
+              )
+              || (
+                link().role == 'student'
+                && link().schoolId == schoolId
+                && resource.data.keys().hasAll(['classId', 'ownerUid'])
+                && resource.data.classId is string
+                && resource.data.ownerUid is string
+                && resource.data.classId == link().classId
+                && resource.data.ownerUid == request.auth.uid
+              )
+            )
           )
         );
     }
@@ -96,13 +178,16 @@ service cloud.firestore {
     match /accountLinks/{uid} {
       allow get: if request.auth != null
         && request.auth.uid == uid
-        && isActiveUser();
+        && request.auth.token.email_verified == true;
       allow list, create, update, delete: if false;
     }
 
     match /users/{internalAccountId} {
-      allow get: if isActiveUser()
-        && link().internalAccountId == internalAccountId;
+      allow get: if request.auth != null
+        && request.auth.token.email_verified == true
+        && hasLink()
+        && isActiveLinkedProfile(internalAccountId, link(), resource.data);
+
       allow list, create, update, delete: if false;
     }
 
@@ -113,18 +198,7 @@ service cloud.firestore {
     }
 
     match /schoolData/{schoolId}/records/{recordId} {
-      allow get: if canReadSchoolRecords(schoolId);
-      allow list: if isActiveUser()
-        && (
-          link().role == 'super_admin'
-          || (link().role in ['admin', 'teacher'] && link().schoolId == schoolId)
-          || (
-            link().role == 'student'
-            && link().schoolId == schoolId
-            && resource.data.classId == link().classId
-            && resource.data.ownerUid == request.auth.uid
-          )
-        );
+      allow get, list: if canReadSchoolRecords(schoolId);
       allow create: if isSchoolAdmin(schoolId)
         && request.resource.data.schoolId == schoolId;
       allow update: if isSchoolAdmin(schoolId)

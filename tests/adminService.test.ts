@@ -1,6 +1,7 @@
 import { test as nodeTest } from "node:test";
 import * as assert from "node:assert/strict";
 import { adminService, BACKUP_SCHEMA_VERSION } from "../src/services/adminService";
+import { contentService } from "../src/services/contentService";
 import { createStudentToken, createTamperProofToken, hashPassword } from "../src/services/cryptoService";
 import {
   ActivityLog,
@@ -640,6 +641,10 @@ test("invalid backup structure does not change students, teachers, or classes", 
 test("ordinary backup includes school data but no account credentials", async () => {
   const user = await seedSuperAdmin();
   setValue("thcs_quang_chau_content_posts", [{ id: "post-1" }]);
+  setValue("thcs_quang_chau_content_questions", [{ id: "question-1" }]);
+  setValue("thcs_quang_chau_content_videos", [{ id: "video-1" }]);
+  setValue("thcs_quang_chau_content_albums", [{ id: "album-1" }]);
+  setValue("thcs_quang_chau_content_images", [{ id: "image-1", imageUrl: "/custom/image.jpg" }]);
   setValue(STUDENTS_KEY, [{ id: "student-1", studentCode: "S-1", fullName: "Student", classId: "class-1" }]);
   setValue(CLASSES_KEY, [{ id: "class-1", gradeId: "grade-1", name: "6A", accessCode: "PRIVATE-CLASS-CODE" }]);
   setValue(TEACHERS_KEY, [{ id: "teacher-1", fullName: "Private Teacher", email: "private@example.test" }]);
@@ -653,11 +658,80 @@ test("ordinary backup includes school data but no account credentials", async ()
   assert.equal("users" in backup, false);
   assert.equal(JSON.stringify(backup).includes(user.passwordHash), false);
   assert.equal(JSON.stringify(backup).includes(user.salt), false);
+  assert.deepEqual((backup.content as { questions: unknown[] }).questions, [{ id: "question-1" }]);
   assert.deepEqual((backup.content as { posts: unknown[] }).posts, [{ id: "post-1" }]);
+  assert.deepEqual((backup.content as { videos: unknown[] }).videos, [{ id: "video-1" }]);
+  assert.deepEqual((backup.content as { albums: unknown[] }).albums, [{ id: "album-1" }]);
+  assert.deepEqual((backup.content as { images: unknown[] }).images, [{ id: "image-1", imageUrl: "/custom/image.jpg" }]);
   assert.deepEqual(backup.students, [{ id: "student-1", studentCode: "S-1", fullName: "Student", classId: "class-1" }]);
   assert.deepEqual(backup.classes, [{ id: "class-1", gradeId: "grade-1", name: "6A", accessCode: "PRIVATE-CLASS-CODE" }]);
   assert.deepEqual(backup.teachers, [{ id: "teacher-1", fullName: "Private Teacher", email: "private@example.test" }]);
   assert.match(String(backup.notice), /không được sao lưu/i);
+});
+
+test("content activity logs use the verified session actor", async () => {
+  const user = await seedSuperAdmin();
+  const spoofedActor = { ...user, fullName: "Spoofed Name", role: "admin" as UserRole };
+
+  const result = await contentService.createPost(spoofedActor, {
+    title: "Test post",
+    summary: "Test summary",
+    content: "Test content",
+    coverImage: "",
+    topicId: 1,
+    status: "draft",
+  });
+
+  assert.equal(result.success, true);
+  const log = adminService.getActivityLogs(user).find((entry) => entry.action === "CREATE_POST");
+  assert.ok(log);
+  assert.equal(log.actorId, user.id);
+  assert.equal(log.actorName, user.fullName);
+  assert.equal(log.actorRole, "super_admin");
+});
+
+test("content activity logging rejects actors without the matching permission", () => {
+  const admin = seedLogActor("admin", []);
+
+  assert.throws(
+    () => adminService.recordContentActivity(admin, {
+      action: "CREATE_POST",
+      entity: "post",
+      details: "Unauthorized test post",
+    }),
+    /manage_posts/
+  );
+  assert.equal(getValue<ActivityLog[]>(LOGS_KEY), null);
+});
+
+test("content status changes use the verified role, not caller-supplied role fields", async () => {
+  const admin = seedLogActor("admin", ["manage_posts"]);
+  setValue("thcs_quang_chau_content_posts", [{
+    id: "pending-post",
+    title: "Pending post",
+    summary: "Pending",
+    content: "Pending content",
+    coverImage: "",
+    topicId: 1,
+    topicTitle: "Topic",
+    author: "Test",
+    status: "pending_approval",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    createdBy: "Test",
+    views: 0,
+  }]);
+  const forgedSuperAdmin = { ...admin, role: "super_admin" as UserRole };
+
+  const result = await contentService.changeContentStatus(
+    forgedSuperAdmin,
+    "post",
+    "pending-post",
+    "published"
+  );
+
+  assert.equal(result.success, false);
+  assert.equal(contentService.getPosts(admin).find((post) => post.id === "pending-post")?.status, "pending_approval");
 });
 
 test("a backup saved in the archive can be read after reload and restored", async () => {

@@ -19,7 +19,7 @@ import {
   verifyTamperProofToken,
   verifyStudentToken,
 } from "./cryptoService";
-import { contentService } from "./contentService";
+import { contentService, type ContentActivityEntry } from "./contentService";
 import { COMPETITION_STORAGE_KEY, isCompetitionData } from "../types/competitionTypes";
 import { decryptBackupPayload, encryptBackupPayload } from "./secureBackup";
 import {
@@ -2186,6 +2186,29 @@ class AdminService {
     return this.getInternalActivityLogs();
   }
 
+  recordContentActivity(actor: UserAccount, entry: ContentActivityEntry): void {
+    const storedActor = this.getSessionStoredUser(actor);
+    if (!storedActor) {
+      throw new Error("LỖI BẢO MẬT: Cần phiên đăng nhập hợp lệ để ghi nhật ký nội dung.");
+    }
+
+    const permissionByEntity: Record<ContentActivityEntry["entity"], AdminPermission> = {
+      question: "manage_questions",
+      post: "manage_posts",
+      video: "manage_videos",
+      image: "manage_images",
+    };
+    const permission = permissionByEntity[entry.entity];
+    if (storedActor.role !== "teacher" && !this.hasPermission(storedActor, permission)) {
+      throw new Error(`LỖI BẢO MẬT: Tài khoản của bạn không được phân quyền "${permission}" để ghi nhật ký nội dung.`);
+    }
+    if (!entry.action.trim() || !entry.details.trim()) {
+      throw new Error("Không thể ghi nhật ký nội dung thiếu hành động hoặc chi tiết.");
+    }
+
+    this.logActivity(storedActor, entry.action, entry.entity, entry.details, entry.entityId);
+  }
+
   private getInternalActivityLogs(): ActivityLog[] {
     let raw: string | null;
     try {
@@ -2211,7 +2234,7 @@ class AdminService {
   private logActivity(
     actor: UserAccount,
     action: string,
-    entity: "user" | "class" | "grade" | "teacher" | "student" | "system" | "permission",
+    entity: ActivityLog["entity"],
     details: string,
     entityId?: string
   ): void {
@@ -2496,3 +2519,10 @@ class AdminService {
 }
 
 export const adminService = new AdminService();
+
+contentService.configureAdminAccess({
+  getCurrentSessionUser: () => adminService.getCurrentSessionUser(),
+  getSessionActor: (actor) => adminService.getSessionActor(actor),
+  hasPermission: (user, permission) => adminService.hasPermission(user, permission),
+  recordContentActivity: (actor, entry) => adminService.recordContentActivity(actor, entry),
+});

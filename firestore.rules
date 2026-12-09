@@ -20,7 +20,7 @@ service cloud.firestore {
     }
 
     function isVerified() {
-      return isSignedIn() && (request.auth.token.email_verified == true || request.auth.token.firebase.sign_in_provider == 'password');
+      return isSignedIn() && request.auth.token.email_verified == true;
     }
 
     function incoming() {
@@ -35,42 +35,233 @@ service cloud.firestore {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    // Lấy thông tin user đáng tin cậy từ database (không tin cậy client gửi lên)
-    function getUserData() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    function getAccountLink() {
+      return get(/databases/$(database)/documents/accountLinks/$(request.auth.uid)).data;
+    }
+
+    function hasAccountLink() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/accountLinks/$(request.auth.uid));
+    }
+
+    function isConsistentLinkedProfile(internalAccountId, accountLink, profile) {
+      return accountLink.keys().hasAll([
+          'authUid', 'internalAccountId', 'role', 'schoolId', 'status', 'createdAt', 'linkedBy'
+        ]) &&
+        accountLink.keys().hasOnly([
+          'authUid', 'internalAccountId', 'role', 'schoolId', 'status', 'createdAt', 'linkedBy', 'classId'
+        ]) &&
+        accountLink.authUid == request.auth.uid &&
+        accountLink.internalAccountId == internalAccountId &&
+        accountLink.internalAccountId is string &&
+        accountLink.role is string &&
+        accountLink.schoolId is string &&
+        accountLink.status is string &&
+        accountLink.createdAt is timestamp &&
+        accountLink.linkedBy is string &&
+        profile.keys().hasAll(['authUid', 'contactEmail', 'role', 'schoolId', 'status']) &&
+        profile.authUid == request.auth.uid &&
+        profile.contactEmail is string &&
+        accountLink.role == profile.role &&
+        accountLink.schoolId == profile.schoolId &&
+        accountLink.status == profile.status &&
+        profile.role in ['super_admin', 'admin', 'teacher', 'student'] &&
+        (profile.role != 'super_admin' || internalAccountId == 'super-admin-root') &&
+        (profile.role != 'student' || accountLink.classId is string) &&
+        profile.status in ['active', 'locked', 'pending'];
+    }
+
+    function isActiveLinkedProfile(internalAccountId, accountLink, profile) {
+      return isConsistentLinkedProfile(internalAccountId, accountLink, profile) &&
+        accountLink.status == 'active' &&
+        profile.status == 'active';
+    }
+
+    // Profiles are keyed by internalAccountId; Auth UIDs resolve through accountLinks.
+    function getUserData(internalAccountId) {
+      return get(
+        /databases/$(database)/documents/users/$(internalAccountId)
+      ).data;
+    }
+
+    function hasActiveAccount(accountLink) {
+      return accountLink.internalAccountId is string &&
+        accountLink.internalAccountId.size() > 0 &&
+        exists(/databases/$(database)/documents/users/$(accountLink.internalAccountId)) &&
+        isActiveLinkedProfile(
+          accountLink.internalAccountId,
+          accountLink,
+          getUserData(accountLink.internalAccountId)
+        );
+    }
+
+    function isActiveUser() {
+      return isVerified() &&
+        hasAccountLink() &&
+        hasActiveAccount(getAccountLink());
     }
 
     function isSuperAdmin() {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        getUserData().role == 'super_admin' &&
-        getUserData().status == 'active';
+      return isActiveUser() &&
+        getUserData(getAccountLink().internalAccountId).role == 'super_admin' &&
+        getAccountLink().internalAccountId == 'super-admin-root';
     }
 
     function isAdmin() {
-      return isSignedIn() &&
-        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
-        (getUserData().role == 'admin' || getUserData().role == 'super_admin') &&
-        getUserData().status == 'active';
+      return isActiveUser() &&
+        getUserData(getAccountLink().internalAccountId).role in ['admin', 'super_admin'];
     }
 
     function hasPermission(permissionName) {
       return isSuperAdmin() || (
         isAdmin() &&
-        permissionName in getUserData().permissions
+        getUserData(getAccountLink().internalAccountId).permissions is list &&
+        permissionName in getUserData(getAccountLink().internalAccountId).permissions
       );
+    }
+
+    function hasSchoolPermission(schoolId, permissionName) {
+      return isActiveUser() && (
+        isSuperAdmin() ||
+        (
+          getUserData(getAccountLink().internalAccountId).role == 'admin' &&
+          getUserData(getAccountLink().internalAccountId).schoolId == schoolId &&
+          getUserData(getAccountLink().internalAccountId).permissions is list &&
+          permissionName in getUserData(getAccountLink().internalAccountId).permissions
+        )
+      );
+    }
+
+    function isSchoolUser(schoolId) {
+      return isActiveUser() &&
+        (
+          getUserData(getAccountLink().internalAccountId).role == 'super_admin' ||
+          getUserData(getAccountLink().internalAccountId).schoolId == schoolId
+        );
+    }
+
+    function canReadStudentWithProfile(student, accountLink, profile) {
+      return isActiveLinkedProfile(accountLink.internalAccountId, accountLink, profile) &&
+        student.schoolId is string &&
+        (
+          (profile.role == 'super_admin' && accountLink.internalAccountId == 'super-admin-root') ||
+          (
+            profile.role == 'admin' &&
+            profile.schoolId == student.schoolId &&
+            profile.permissions is list &&
+            (
+              'manage_students' in profile.permissions ||
+              'view_reports' in profile.permissions
+            )
+          ) ||
+          (
+            profile.role == 'teacher' &&
+            profile.schoolId == student.schoolId &&
+            profile.homeroomClassId is string &&
+            student.classId is string &&
+            student.classId == profile.homeroomClassId
+          )
+        );
+    }
+
+    function canReadStudentWithLink(student, accountLink) {
+      return accountLink.internalAccountId is string &&
+        accountLink.internalAccountId.size() > 0 &&
+        exists(/databases/$(database)/documents/users/$(accountLink.internalAccountId)) &&
+        canReadStudentWithProfile(
+          student,
+          accountLink,
+          getUserData(accountLink.internalAccountId)
+        );
+    }
+
+    function canReadStudent(student) {
+      return isVerified() &&
+        hasAccountLink() &&
+        canReadStudentWithLink(student, getAccountLink());
+    }
+
+    function hasValidActivityLogFields(logId) {
+      return incoming().keys().hasAll([
+          'id', 'schoolId', 'timestamp', 'actorId', 'actorName', 'actorRole',
+          'action', 'entity', 'details'
+        ]) &&
+        incoming().keys().hasOnly([
+          'id', 'schoolId', 'timestamp', 'actorId', 'actorName', 'actorRole',
+          'action', 'entity', 'entityId', 'details', 'ipAddress'
+        ]) &&
+        isValidId(logId) &&
+        incoming().id is string &&
+        incoming().id == logId &&
+        incoming().schoolId is string &&
+        isValidId(incoming().schoolId) &&
+        incoming().timestamp is string &&
+        incoming().timestamp.matches(
+          '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$'
+        ) &&
+        incoming().actorId is string &&
+        incoming().actorName is string &&
+        incoming().actorName.size() > 0 &&
+        incoming().actorName.size() <= 160 &&
+        incoming().actorRole is string &&
+        incoming().action is string &&
+        incoming().action.size() > 0 &&
+        incoming().action.size() <= 100 &&
+        incoming().entity in [
+          'user', 'class', 'grade', 'teacher', 'student', 'system',
+          'permission', 'question', 'post', 'video', 'image'
+        ] &&
+        incoming().details is string &&
+        incoming().details.size() > 0 &&
+        incoming().details.size() <= 5000 &&
+        (!('entityId' in incoming()) ||
+          (incoming().entityId is string && incoming().entityId.size() <= 128)) &&
+        (!('ipAddress' in incoming()) ||
+          (incoming().ipAddress is string && incoming().ipAddress.size() <= 64));
+    }
+
+    function canCreateActivityLog(logId) {
+      let internalAccountId = getAccountLink().internalAccountId;
+      let profile = getUserData(internalAccountId);
+      return isActiveUser() &&
+        hasValidActivityLogFields(logId) &&
+        incoming().actorId == request.auth.uid &&
+        profile.fullName is string &&
+        profile.fullName.size() > 0 &&
+        incoming().actorName == profile.fullName &&
+        incoming().actorRole == profile.role &&
+        (
+          (
+            profile.role in ['admin', 'teacher'] &&
+            incoming().schoolId == profile.schoolId
+          ) ||
+          (
+            isSuperAdmin() &&
+            exists(/databases/$(database)/documents/schools/$(incoming().schoolId))
+          )
+        );
     }
 
     // 2. SCHOOLS COLLECTION: Thông tin trường học
     match /schools/{schoolId} {
-      allow read: if isSignedIn();
+      allow read: if isSchoolUser(schoolId);
       allow create, update, delete: if isSuperAdmin() && isValidId(schoolId);
+    }
+
+    // Verified users can read only their own link; writes remain server-only.
+    match /accountLinks/{uid} {
+      allow get: if isVerified() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
     }
 
     // 3. USERS COLLECTION: Tài khoản quản trị & giáo viên
     match /users/{userId} {
       // Người dùng chỉ được xem profile của chính mình; Admin chính được xem danh sách để quản lý
-      allow get: if isSignedIn() && (request.auth.uid == userId || isSuperAdmin());
+      allow get: if (
+        isVerified() &&
+        hasAccountLink() &&
+        isActiveLinkedProfile(userId, getAccountLink(), resource.data)
+      ) || (isSuperAdmin() && userId != 'super-admin-root');
       allow list: if isSuperAdmin();
 
       // Chỉ Admin chính mới được tạo tài khoản Admin phụ; Tuyệt đối không cho phép tự đăng ký Super Admin
@@ -78,7 +269,7 @@ service cloud.firestore {
         isValidId(userId) &&
         incoming().role != 'super_admin' &&
         incoming().keys().hasAll(['schoolId', 'email', 'fullName', 'role', 'status', 'permissions', 'createdAt']) &&
-        incoming().schoolId == getUserData().schoolId;
+        incoming().schoolId == getUserData(getAccountLink().internalAccountId).schoolId;
 
       // Không cho phép Admin phụ tự nâng quyền hoặc sửa role/permissions
       allow update: if isSuperAdmin() &&
@@ -97,13 +288,13 @@ service cloud.firestore {
 
     // 5. CLASSES COLLECTION: Quản lý Lớp học (6A1, 6A2, 7A1, 8C1,...)
     match /classes/{classId} {
-      allow read: if isSignedIn();
-      allow create: if hasPermission('manage_classes') &&
+      allow read: if isSchoolUser(resource.data.schoolId);
+      allow create: if hasSchoolPermission(incoming().schoolId, 'manage_classes') &&
         isValidId(classId) &&
         incoming().keys().hasAll(['schoolId', 'gradeLevel', 'name', 'academicYear', 'studentCount', 'status']) &&
         incoming().name is string && incoming().name.size() <= 20;
 
-      allow update: if hasPermission('manage_classes') &&
+      allow update: if hasSchoolPermission(existing().schoolId, 'manage_classes') &&
         incoming().schoolId == existing().schoolId;
 
       allow delete: if isSuperAdmin();
@@ -111,8 +302,12 @@ service cloud.firestore {
 
     // 6. TEACHERS COLLECTION: Quản lý Giáo viên
     match /teachers/{teacherId} {
-      allow read: if isSignedIn();
-      allow create, update: if hasPermission('manage_teachers') &&
+      allow read: if isSchoolUser(resource.data.schoolId);
+      allow create: if hasSchoolPermission(incoming().schoolId, 'manage_teachers') &&
+        isValidId(teacherId) &&
+        incoming().keys().hasAll(['schoolId', 'fullName', 'email', 'subject', 'status']);
+      allow update: if hasSchoolPermission(existing().schoolId, 'manage_teachers') &&
+        incoming().schoolId == existing().schoolId &&
         isValidId(teacherId) &&
         incoming().keys().hasAll(['schoolId', 'fullName', 'email', 'subject', 'status']);
       allow delete: if isSuperAdmin();
@@ -123,12 +318,13 @@ service cloud.firestore {
       // Chỉ Admin chính, Admin phụ có quyền 'manage_students'/'view_reports',
       // hoặc Giáo viên chủ nhiệm lớp của học sinh đó mới được xem.
       // Học sinh hoặc người dùng ngoài lớp tuyệt đối không được xem danh bạ toàn trường.
-      allow read: if isSuperAdmin() ||
-        hasPermission('manage_students') ||
-        hasPermission('view_reports') ||
-        (isSignedIn() && getUserData().role == 'teacher' && resource.data.classId == getUserData().homeroomClassId);
+      allow read: if canReadStudent(resource.data);
 
-      allow create, update: if hasPermission('manage_students') &&
+      allow create: if hasSchoolPermission(incoming().schoolId, 'manage_students') &&
+        isValidId(studentId) &&
+        incoming().keys().hasAll(['schoolId', 'studentCode', 'fullName', 'gradeLevel', 'classId', 'status']);
+      allow update: if hasSchoolPermission(existing().schoolId, 'manage_students') &&
+        incoming().schoolId == existing().schoolId &&
         isValidId(studentId) &&
         incoming().keys().hasAll(['schoolId', 'studentCode', 'fullName', 'gradeLevel', 'classId', 'status']);
       allow delete: if isSuperAdmin();
@@ -137,12 +333,10 @@ service cloud.firestore {
     // 8. ACTIVITY LOGS COLLECTION: Nhật ký hoạt động (Bất biến)
     match /activityLogs/{logId} {
       // Chỉ Admin chính và Admin phụ có quyền view_reports mới được xem nhật ký
-      allow read: if isSuperAdmin() || hasPermission('view_reports');
+      allow read: if isSuperAdmin() ||
+        hasSchoolPermission(resource.data.schoolId, 'view_reports');
       // Nhật ký chỉ được tạo mới (append-only), không ai được chỉnh sửa hoặc xóa
-      allow create: if isSignedIn() &&
-        isValidId(logId) &&
-        incoming().actorId == request.auth.uid &&
-        incoming().keys().hasAll(['schoolId', 'timestamp', 'actorId', 'actorName', 'actorRole', 'action', 'entity', 'details']);
+      allow create: if canCreateActivityLog(logId);
       allow update, delete: if false;
     }
 
